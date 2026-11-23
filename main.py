@@ -30,7 +30,7 @@ def classify(payload):
     for alert in payload.alerts:
         if alert.status == "firing" and alert.labels.get("env") == "aws":
             firing_names.append(alert.labels.get("alertname"))
-    if "ServiceDomainDown" in firing_names and "OtherAlert" in firing_names:
+    if "ServiceDomainDown" in firing_names and "AWSOriginDown" in firing_names:
         return "SITE_OUTAGE"
     return "UNKNOWN"
 
@@ -69,8 +69,8 @@ def receive_webhook(payload: AlertmanagerPayload):
         record = incidents[key]
         if record["failure_type"] == "SITE_OUTAGE" and not record["sent_to_recovery"]:
             body = build_request(record["incident_id"], payload)
-            print("WOULD SEND:", body)
-            record["sent_to_recovery"] = True
+            if send_to_recovery(body):
+                record["sent_to_recovery"] = True
     elif payload.status == "resolved":
         if current is not None and "firing" in current["status"]:
             current["status"] = "resolved"

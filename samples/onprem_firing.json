@@ -1,0 +1,25 @@
+{
+  "version": "4",
+  "groupKey": "{}:{env=\"onprem\"}",
+  "status": "firing",
+  "receiver": "onprem",
+  "externalURL": "http://monitoring:9093",
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": {"alertname": "StandbyNotReady", "env": "onprem", "category": "standby", "severity": "warning", "target_name": "onprem-standby"},
+      "annotations": {},
+      "startsAt": "2026-11-24T15:30:05.000+09:00",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "fingerprint": "aaaa111122223333"
+    },
+    {
+      "status": "firing",
+      "labels": {"alertname": "OnpremMetricsMissing", "env": "onprem", "category": "standby", "severity": "critical"},
+      "annotations": {},
+      "startsAt": "2026-11-24T15:30:20.000+09:00",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "fingerprint": "bbbb444455556666"
+    }
+  ]
+}

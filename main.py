@@ -1,5 +1,6 @@
 from fastapi import FastAPI
 from models import AlertmanagerPayload
+from datetime import datetime
 import uuid
 
 import os
@@ -35,26 +36,58 @@ def send_to_recovery(body):
 app = FastAPI()
 incidents = {}
 
-def classify(payload):
-    firing_names = []
-    for alert in payload.alerts:
-        if alert.status == "firing" and alert.labels.get("env") == "aws":
-            firing_names.append(alert.labels.get("alertname"))
-    if "ServiceDomainDown" in firing_names and "AWSOriginDown" in firing_names:
-        return "SITE_OUTAGE"
-    return "UNKNOWN"
+def counts(alert):
+    if alert.labels.get("alertname") == "DeploymentReplicasUnavailable":
+        return alert.labels.get("deployment") == "coupon" and alert.labels.get("namespace") == "coupon"
+    return True
 
-def build_request(record, payload):
-    names = []
+RULES = [
+    ("SITE_OUTAGE", "aws", [["ServiceDomainDown", "AWSOriginDown"]]),
+    ("RECOVERY_UNAVAILABLE", "onprem", [
+        ["StandbyNotReady", "OnpremMetricsMissing"],
+        ["StandbyNotReady", "DeploymentReplicasUnavailable"],
+        ["ReplicationLagHigh"],
+    ]),
+]
+
+def classify(payload):
+    firing = {}
     for alert in payload.alerts:
+        if alert.status == "firing" and counts(alert):
+            firing[(alert.labels.get("env"), alert.labels.get("alertname"))] = alert
+    for failure_type, env, name_sets in RULES:
+        for names in name_sets:
+            if all((env, n) in firing for n in names):
+                return failure_type, [firing[(env, n)] for n in names]
+    return "UNKNOWN", []
+
+def build_request(record, matched):
+    names = []
+    details = []
+    latest = matched[0]
+    for alert in matched:
         names.append(alert.labels.get("alertname"))
+        details.append({
+            "alertname": alert.labels.get("alertname"),
+            "fingerprint": alert.fingerprint,
+            "status": alert.status,
+            "severity": alert.labels.get("severity"),
+            "startsAt": alert.startsAt,
+        })
+        if datetime.fromisoformat(alert.startsAt) > datetime.fromisoformat(latest.startsAt):
+            latest = alert
     return {
         "event_id": record["event_id"],
         "incident_id": record["incident_id"],
         "failure_type": record["failure_type"],
         "source": "diagnosis-engine",
-        "detected_at": payload.alerts[0].startsAt,
-        "description": "AWS site outage: " + ", ".join(names),
+        "detected_at": latest.startsAt,
+        "description": record["failure_type"] + ": " + ", ".join(names),
+        "diagnosis_result": {
+            "rule": record["failure_type"],
+            "alerts": names,
+            "alert_details": details,
+        },
     }
 
 @app.get("/healthz")
@@ -74,10 +107,11 @@ def receive_webhook(payload: AlertmanagerPayload):
             incidents[key] = {"incident_id": str(uuid.uuid4()), "event_id": str(uuid.uuid4()), "status": "firing", "alert_count": len(payload.alerts), "sent_to_recovery": False}
         else:
             current["alert_count"] = len(payload.alerts)
-        incidents[key]["failure_type"] = classify(payload)
+        failure_type, matched = classify(payload)
+        incidents[key]["failure_type"] = failure_type
         record = incidents[key]
-        if record["failure_type"] == "SITE_OUTAGE" and not record["sent_to_recovery"]:
-            body = build_request(record, payload)
+        if failure_type != "UNKNOWN" and not record["sent_to_recovery"]:
+            body = build_request(record, matched)
             if send_to_recovery(body):
                 record["sent_to_recovery"] = True
     elif payload.status == "resolved":

@@ -5,10 +5,14 @@ import uuid
 
 import os
 import httpx
+import json
+import sqlite3
+import threading
 
 RECOVERY_URL = os.getenv("RECOVERY_URL", "http://127.0.0.1:8000")
 DIAGNOSIS_API_KEY = os.getenv("DIAGNOSIS_API_KEY")
 DRY_RUN = os.getenv("DRY_RUN", "1") != "0"
+IGNORE_TEST = os.getenv("IGNORE_TEST", "1") != "0"
 
 def send_to_recovery(body):
     if DRY_RUN:
@@ -17,6 +21,7 @@ def send_to_recovery(body):
     if not DIAGNOSIS_API_KEY:
         print("NO API KEY SET, NOT SENDING")
         return False
+    print("SENDING:", body)
     try:
         r = httpx.post(
             RECOVERY_URL + "/api/v1/diagnosis/events",
@@ -34,9 +39,26 @@ def send_to_recovery(body):
     return False
 
 app = FastAPI()
-incidents = {}
+DB_PATH = os.getenv("DB_PATH", "incidents.db")
+db = sqlite3.connect(DB_PATH, check_same_thread=False)
+db_lock = threading.Lock()
+db.execute("CREATE TABLE IF NOT EXISTS incidents (group_key TEXT PRIMARY KEY, data TEXT NOT NULL)")
+db.commit()
+
+def save_incident(key, record):
+    with db_lock:
+        db.execute("INSERT OR REPLACE INTO incidents (group_key, data) VALUES (?, ?)", (key, json.dumps(record)))
+        db.commit()
+
+def load_incidents():
+    rows = db.execute("SELECT group_key, data FROM incidents").fetchall()
+    return {k: json.loads(d) for k, d in rows}
+
+incidents = load_incidents()
 
 def counts(alert):
+    if IGNORE_TEST and alert.labels.get("test", "").lower() == "true":
+        return False
     if alert.labels.get("alertname") == "DeploymentReplicasUnavailable":
         return alert.labels.get("deployment") == "coupon" and alert.labels.get("namespace") == "coupon"
     return True
@@ -67,13 +89,17 @@ def build_request(record, matched):
     latest = matched[0]
     for alert in matched:
         names.append(alert.labels.get("alertname"))
-        details.append({
+        detail = {
             "alertname": alert.labels.get("alertname"),
             "fingerprint": alert.fingerprint,
             "status": alert.status,
             "severity": alert.labels.get("severity"),
             "startsAt": alert.startsAt,
-        })
+        }
+        for key in ["env", "namespace", "deployment", "test"]:
+            if key in alert.labels:
+                detail[key] = alert.labels[key]
+        details.append(detail)
         if datetime.fromisoformat(alert.startsAt) > datetime.fromisoformat(latest.startsAt):
             latest = alert
     return {
@@ -117,6 +143,8 @@ def receive_webhook(payload: AlertmanagerPayload):
     elif payload.status == "resolved":
         if current is not None and "firing" in current["status"]:
             current["status"] = "resolved"
+    if key in incidents:
+        save_incident(key, incidents[key])
     return {"received": len(payload.alerts)}
 
 

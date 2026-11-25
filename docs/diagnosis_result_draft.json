@@ -1,8 +1,30 @@
 {
-  "event_id": "659377f5-4c86-44c5-8c02-2b35b0bec7db",
-  "incident_id": "2b7a2964-e465-49b8-9a20-df477ced33c1",
-  "failure_type": "SITE_OUTAGE",
+  "event_id": "50b4798d-2ffc-4607-84c9-e94137718b8f",
+  "incident_id": "48c105bd-4e7f-4a4f-9e5c-72937cff4248",
+  "failure_type": "RECOVERY_UNAVAILABLE",
   "source": "diagnosis-engine",
-  "detected_at": "2026-11-30T14:03:15.000+09:00",
-  "description": "AWS site outage: AWSOriginDown, ServiceDomainDown, AWSMetricsMissing"
+  "detected_at": "2026-11-24T15:30:20.000+09:00",
+  "description": "RECOVERY_UNAVAILABLE: StandbyNotReady, OnpremMetricsMissing",
+  "diagnosis_result": {
+    "rule": "RECOVERY_UNAVAILABLE",
+    "alerts": ["StandbyNotReady", "OnpremMetricsMissing"],
+    "alert_details": [
+      {
+        "alertname": "StandbyNotReady",
+        "fingerprint": "aaaa111122223333",
+        "status": "firing",
+        "severity": "warning",
+        "startsAt": "2026-11-24T15:30:05.000+09:00",
+        "env": "onprem"
+      },
+      {
+        "alertname": "OnpremMetricsMissing",
+        "fingerprint": "bbbb444455556666",
+        "status": "firing",
+        "severity": "critical",
+        "startsAt": "2026-11-24T15:30:20.000+09:00",
+        "env": "onprem"
+      }
+    ]
+  }
 }

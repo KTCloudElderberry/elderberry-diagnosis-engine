@@ -1,6 +1,6 @@
 from fastapi import FastAPI
 from models import AlertmanagerPayload
-from datetime import datetime
+from datetime import datetime, timezone
 import uuid
 
 import os
@@ -13,6 +13,7 @@ RECOVERY_URL = os.getenv("RECOVERY_URL", "http://127.0.0.1:8000")
 DIAGNOSIS_API_KEY = os.getenv("DIAGNOSIS_API_KEY")
 DRY_RUN = os.getenv("DRY_RUN", "1") != "0"
 IGNORE_TEST = os.getenv("IGNORE_TEST", "1") != "0"
+SEND_RESOLVED = os.getenv("SEND_RESOLVED", "0") == "1"
 
 def send_to_recovery(body):
     if DRY_RUN:
@@ -102,7 +103,10 @@ def build_request(record, matched):
         details.append(detail)
         if datetime.fromisoformat(alert.startsAt) > datetime.fromisoformat(latest.startsAt):
             latest = alert
-    return {
+    record["alerts"] = names
+    record["detected_at"] = latest.startsAt
+    record["sent_failure_type"] = record["failure_type"]
+    body = {
         "event_id": record["event_id"],
         "incident_id": record["incident_id"],
         "failure_type": record["failure_type"],
@@ -111,6 +115,54 @@ def build_request(record, matched):
         "description": record["failure_type"] + ": " + ", ".join(names),
         "diagnosis_result": {
             "rule": record["failure_type"],
+            "alerts": names,
+            "alert_details": details,
+        },
+    }
+    if SEND_RESOLVED:
+        body["status"] = "firing"
+        body["resolved_at"] = None
+    return body
+
+
+def build_resolved_request(record, payload):
+    if "resolved_event_id" not in record:
+        record["resolved_event_id"] = str(uuid.uuid4())
+    names = record["alerts"]
+    details = []
+    ends = []
+    for alert in payload.alerts:
+        if alert.labels.get("alertname") in names:
+            detail = {
+                "alertname": alert.labels.get("alertname"),
+                "fingerprint": alert.fingerprint,
+                "status": alert.status,
+                "severity": alert.labels.get("severity"),
+                "startsAt": alert.startsAt,
+            }
+            ends_at = getattr(alert, "endsAt", None)
+            if ends_at:
+                detail["endsAt"] = ends_at
+                ends.append(ends_at)
+            for key in ["env", "namespace", "deployment", "test"]:
+                if key in alert.labels:
+                    detail[key] = alert.labels[key]
+            details.append(detail)
+    if ends:
+        resolved_at = max(ends, key=datetime.fromisoformat)
+    else:
+        resolved_at = datetime.now(timezone.utc).isoformat()
+    return {
+        "event_id": record["resolved_event_id"],
+        "incident_id": record["incident_id"],
+        "failure_type": record["sent_failure_type"],
+        "source": "diagnosis-engine",
+        "status": "resolved",
+        "detected_at": record["detected_at"],
+        "resolved_at": resolved_at,
+        "description": "RESOLVED " + record["sent_failure_type"] + ": " + ", ".join(names),
+        "diagnosis_result": {
+            "rule": record["sent_failure_type"],
             "alerts": names,
             "alert_details": details,
         },
@@ -143,6 +195,10 @@ def receive_webhook(payload: AlertmanagerPayload):
     elif payload.status == "resolved":
         if current is not None and "firing" in current["status"]:
             current["status"] = "resolved"
+        if SEND_RESOLVED and current is not None and current.get("sent_to_recovery") and "alerts" in current and not current.get("resolved_sent"):
+            body = build_resolved_request(current, payload)
+            if send_to_recovery(body):
+                current["resolved_sent"] = True
     if key in incidents:
         save_incident(key, incidents[key])
     return {"received": len(payload.alerts)}

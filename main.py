@@ -189,15 +189,17 @@ def receive_webhook(payload: AlertmanagerPayload):
         incidents[key]["failure_type"] = failure_type
         record = incidents[key]
         if failure_type != "UNKNOWN" and not record["sent_to_recovery"]:
-            body = build_request(record, matched)
-            if send_to_recovery(body):
+            if "firing_body" not in record:
+                record["firing_body"] = build_request(record, matched)
+            if send_to_recovery(record["firing_body"]):
                 record["sent_to_recovery"] = True
     elif payload.status == "resolved":
         if current is not None and "firing" in current["status"]:
             current["status"] = "resolved"
         if SEND_RESOLVED and current is not None and current.get("sent_to_recovery") and "alerts" in current and not current.get("resolved_sent"):
-            body = build_resolved_request(current, payload)
-            if send_to_recovery(body):
+            if "resolved_body" not in current:
+                current["resolved_body"] = build_resolved_request(current, payload)
+            if send_to_recovery(current["resolved_body"]):
                 current["resolved_sent"] = True
     if key in incidents:
         save_incident(key, incidents[key])

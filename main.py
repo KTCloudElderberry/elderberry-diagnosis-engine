@@ -8,6 +8,7 @@ import httpx
 import json
 import sqlite3
 import threading
+import time
 
 RECOVERY_URL = os.getenv("RECOVERY_URL", "http://127.0.0.1:8000")
 DIAGNOSIS_API_KEY = os.getenv("DIAGNOSIS_API_KEY")
@@ -15,29 +16,45 @@ DRY_RUN = os.getenv("DRY_RUN", "1") != "0"
 IGNORE_TEST = os.getenv("IGNORE_TEST", "1") != "0"
 SEND_RESOLVED = os.getenv("SEND_RESOLVED", "0") == "1"
 
+RETRY_DELAYS = [30, 60, 120, 300]   # seconds; the last value repeats as the max
+state_lock = threading.Lock()       # webhook thread and retry thread must not edit incidents at the same time
+
+def judge_rejection(text):
+    # returns ("fatal", None) = never retry, or ("retry", seconds_or_None)
+    detail = None
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            detail = data.get("detail")
+    except ValueError:
+        pass
+    if isinstance(detail, dict):
+        if detail.get("code") == "EVENT_ID_CONFLICT" or detail.get("retryable") is False:
+            return "fatal", None
+        retry_after = detail.get("retry_after_seconds")
+        if isinstance(retry_after, (int, float)):
+            return "retry", retry_after
+    return "retry", None
+
 def send_to_recovery(body):
     if DRY_RUN:
         print("WOULD SEND:", body)
-        return True
+        return "ok", None
     if not DIAGNOSIS_API_KEY:
         print("NO API KEY SET, NOT SENDING")
-        return False
+        return "retry", None
     print("SENDING:", body)
     try:
-        r = httpx.post(
-            RECOVERY_URL + "/api/v1/diagnosis/events",
-            json=body,
-            headers={"X-Diagnosis-API-Key": DIAGNOSIS_API_KEY},
-            timeout=5,
-        )
+        r = httpx.post(RECOVERY_URL + "/api/v1/diagnosis/events", json=body,
+                       headers={"X-Diagnosis-API-Key": DIAGNOSIS_API_KEY}, timeout=5)
     except httpx.HTTPError as e:
         print("SEND FAILED:", e)
-        return False
+        return "retry", None
     if r.status_code // 100 == 2:
         print("SENT:", r.status_code, r.text)
-        return True
+        return "ok", None
     print("RECOVERY REJECTED:", r.status_code, r.text)
-    return False
+    return judge_rejection(r.text)
 
 app = FastAPI()
 DB_PATH = os.getenv("DB_PATH", "incidents.db")
@@ -56,6 +73,52 @@ def load_incidents():
     return {k: json.loads(d) for k, d in rows}
 
 incidents = load_incidents()
+
+def deliver(record, kind):
+    # kind is "firing" or "resolved"; sends the SAVED body, so event_id never changes
+    outcome, retry_after = send_to_recovery(record[kind + "_body"])
+    if outcome == "ok":
+        record["sent_to_recovery" if kind == "firing" else "resolved_sent"] = True
+        record.pop(kind + "_retry", None)
+        return
+    if outcome == "fatal":
+        record[kind + "_failed"] = True
+        record.pop(kind + "_retry", None)
+        print("NOT RETRYING (permanent rejection):", kind, record["incident_id"])
+        return
+    count = record.get(kind + "_retry", {}).get("count", 0) + 1
+    delay = RETRY_DELAYS[min(count - 1, len(RETRY_DELAYS) - 1)]
+    if isinstance(retry_after, (int, float)):
+        delay = max(delay, retry_after)
+    record[kind + "_retry"] = {"count": count, "next_at": time.time() + delay}
+    print("WILL RETRY", kind, "in", delay, "s (attempt", count, ")")
+
+def retry_due():
+    now = time.time()
+    with state_lock:
+        for key, record in list(incidents.items()):
+            for kind in ("firing", "resolved"):
+                state = record.get(kind + "_retry")
+                if not state or state["next_at"] > now:
+                    continue
+                if kind == "firing" and record["status"] == "resolved":
+                    record.pop("firing_retry", None)   # problem already over, stop
+                    save_incident(key, record)
+                    continue
+                if kind == "resolved" and not SEND_RESOLVED:
+                    continue
+                deliver(record, kind)
+                save_incident(key, record)
+
+def retry_loop():
+    while True:
+        time.sleep(5)
+        try:
+            retry_due()
+        except Exception as e:
+            print("RETRY LOOP ERROR:", e)
+
+threading.Thread(target=retry_loop, daemon=True).start()
 
 def counts(alert):
     if IGNORE_TEST and alert.labels.get("test", "").lower() == "true":
@@ -175,11 +238,14 @@ def healthz():
 
 @app.post("/alerts")
 def receive_webhook(payload: AlertmanagerPayload):
+    with state_lock:
+        return process_alerts(payload)
+
+def process_alerts(payload):
     for alert in payload.alerts:
         print(alert.labels.get("alertname"), alert.status, alert.fingerprint)
     key = payload.groupKey
     current = incidents.get(key)
-
     if payload.status == "firing":
         if current is None or "firing" not in current["status"]:
             incidents[key] = {"incident_id": str(uuid.uuid4()), "event_id": str(uuid.uuid4()), "status": "firing", "alert_count": len(payload.alerts), "sent_to_recovery": False}
@@ -188,23 +254,23 @@ def receive_webhook(payload: AlertmanagerPayload):
         failure_type, matched = classify(payload)
         incidents[key]["failure_type"] = failure_type
         record = incidents[key]
-        if failure_type != "UNKNOWN" and not record["sent_to_recovery"]:
+        if (failure_type != "UNKNOWN" and not record["sent_to_recovery"]
+                and not record.get("firing_failed") and "firing_retry" not in record):
             if "firing_body" not in record:
                 record["firing_body"] = build_request(record, matched)
-            if send_to_recovery(record["firing_body"]):
-                record["sent_to_recovery"] = True
+            deliver(record, "firing")
     elif payload.status == "resolved":
         if current is not None and "firing" in current["status"]:
             current["status"] = "resolved"
-        if SEND_RESOLVED and current is not None and current.get("sent_to_recovery") and "alerts" in current and not current.get("resolved_sent"):
+        if (SEND_RESOLVED and current is not None and current.get("sent_to_recovery")
+                and "alerts" in current and not current.get("resolved_sent")
+                and not current.get("resolved_failed") and "resolved_retry" not in current):
             if "resolved_body" not in current:
                 current["resolved_body"] = build_resolved_request(current, payload)
-            if send_to_recovery(current["resolved_body"]):
-                current["resolved_sent"] = True
+            deliver(current, "resolved")
     if key in incidents:
         save_incident(key, incidents[key])
     return {"received": len(payload.alerts)}
-
 
 @app.get("/incidents")
 def get_incidents():

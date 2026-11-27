@@ -19,6 +19,8 @@ SEND_RESOLVED = os.getenv("SEND_RESOLVED", "0") == "1"
 RETRY_DELAYS = [30, 60, 120, 300]   # seconds; the last value repeats as the max
 state_lock = threading.Lock()       # webhook thread and retry thread must not edit incidents at the same time
 
+NO_RETRY_CODES = ("EVENT_ID_CONFLICT", "RECOVERY_DATABASE_CONSTRAINT_FAILED")
+
 def judge_rejection(text):
     # returns ("fatal", None) = never retry, or ("retry", seconds_or_None)
     detail = None
@@ -29,7 +31,7 @@ def judge_rejection(text):
     except ValueError:
         pass
     if isinstance(detail, dict):
-        if detail.get("code") == "EVENT_ID_CONFLICT" or detail.get("retryable") is False:
+        if detail.get("code") in NO_RETRY_CODES or detail.get("retryable") is False:
             return "fatal", None
         retry_after = detail.get("retry_after_seconds")
         if isinstance(retry_after, (int, float)):

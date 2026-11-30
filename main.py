@@ -250,6 +250,10 @@ def process_alerts(payload):
     current = incidents.get(key)
     if payload.status == "firing":
         if current is None or "firing" not in current["status"]:
+            if current is not None:
+                archive_key = key + "#" + current["incident_id"]
+                incidents[archive_key] = current
+                save_incident(archive_key, current)
             incidents[key] = {"incident_id": str(uuid.uuid4()), "event_id": str(uuid.uuid4()), "status": "firing", "alert_count": len(payload.alerts), "sent_to_recovery": False}
         else:
             current["alert_count"] = len(payload.alerts)

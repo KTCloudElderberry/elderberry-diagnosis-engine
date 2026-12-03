@@ -1,9 +1,7 @@
 # diagnosis-engine
 
-<!-- TODO 표시가 있는 곳은 실제 코드 기준으로 채우거나 지워 주세요. 제출 전 `TODO`로 검색해서 남은 게 없는지 확인. -->
-
-Alertmanager가 보낸 **AWS 사이트 장애·품질 저하 알림**을 받아, Prometheus 지표로 **실제 사이트 장애인지**와 **온프레미스 Standby로 넘어가도 안전한지**를 판단하는 진단 엔진입니다.
-판단 결과와 근거를 Discord로 알리고, DR이 필요하면 복구 엔진에 넘깁니다.
+Alertmanager가 보낸 알림을 받아 **어떤 장애인지 분류**하고, DR 판단이 필요한 장애만 **복구 엔진에 이벤트로 전달**하는 진단 엔진입니다.
+알림 하나만 보고 판단하지 않고, **서로 다른 알림이 함께 발생했는지**를 기준으로 사이트 장애와 Standby 이상을 구분합니다.
 
 > 하이브리드 클라우드 기반 장애 진단 및 자동 복구 플랫폼
 > 5팀 (KTCloudElderberry)
@@ -14,119 +12,146 @@ Alertmanager가 보낸 **AWS 사이트 장애·품질 저하 알림**을 받아,
 
 | 순서 | 단계 | 내용 |
 | --- | --- | --- |
-| 1 | 수신 | Alertmanager 웹훅(`category=site` / `quality`)을 받는다 |
-| 2 | 중복 정리 | 같은 장애로 여러 알림이 들어와도 한 번만 진단한다 <!-- TODO: 실제로 하는지, 기준(fingerprint/시간창) --> |
-| 3 | 사이트 장애 판단 | Blackbox 결과(도메인·ALB), Agent 지표 끊김, SLI·Error Budget 소진 속도를 Prometheus에서 조회해 일시적 오류인지 사이트 장애인지 구분한다 |
-| 4 | Standby 안전 판단 | 온프렘 Standby 점검, Tailscale 터널, CNPG **복제 지연(RPO)**, 대기 Pod Ready를 확인한다 |
-| 5 | 결론 | `TODO` 판단 결과 종류 (예: FAILOVER 권고 / HOLD / 정상) |
-| 6 | 전달 | 판단 결과와 근거를 Discord로 알리고, DR이 필요하면 복구 엔진에 넘긴다 (운영자 승인 요청 포함) |
-| 7 | 기록 | 알림 수신·판단 시각을 남겨 MTTD 근거로 쓴다 <!-- TODO: 어디에 남기는지 (로그/DB/지표) --> |
+| 1 | 수신 | Alertmanager 웹훅을 `POST /alerts`로 받는다 |
+| 2 | 걸러내기 | `test="true"` 라벨이 붙은 테스트 알림, 쿠폰 앱이 아닌 Deployment 알림은 판단에서 뺀다 |
+| 3 | 장애 묶기 | Alertmanager의 `groupKey`를 장애 단위로 보고, 같은 장애로 알림이 여러 번 와도 하나의 장애(`incident_id`)로 관리한다 |
+| 4 | 분류 | 현재 firing 중인 알림 조합을 판단 규칙과 비교해 `SITE_OUTAGE` / `RECOVERY_UNAVAILABLE` / `UNKNOWN`으로 분류한다 |
+| 5 | 전달 | `UNKNOWN`이 아니면 복구 엔진에 진단 이벤트를 한 번만 보낸다 (API 키 인증) |
+| 6 | 재시도 | 전송이 실패하면 30초 → 60초 → 120초 → 300초 간격으로 다시 보내고, 복구 엔진이 영구 거절하면 멈춘다 |
+| 7 | 해소 | 알림이 resolved되면 장애 상태를 바꾸고, 설정에 따라 해소 이벤트도 보낸다 |
+| 8 | 기록 | 모든 장애 상태를 SQLite에 저장해 엔진이 재시작돼도 이어서 처리한다 |
 
 ---
 
 ## 구성
 
-| 위치 | 구성 | 비고 |
+| 위치 | 구성 | 역할 |
 | --- | --- | --- |
-| **KT Control VM** | 진단 엔진 컨테이너 (이 저장소) | 복구 엔진과 별도 컨테이너 |
-| KT 모니터링 VM | Prometheus, Alertmanager | 알림을 웹훅으로 보내고, 진단 시 조회 대상 |
-| KT Control VM | 복구 엔진 | 진단 결과를 받아 DB 승격·트래픽 전환 수행 |
-| 외부 | Discord | 판단 결과·근거 알림 |
+| KT 모니터링 VM | Alertmanager | 알림을 진단 엔진 웹훅으로 보냄 |
+| **KT Control VM** | 진단 엔진 (이 저장소) | 알림 분류, 복구 엔진에 이벤트 전달 |
+| KT Control VM | 복구 엔진 | 진단 이벤트를 받아 DB 승격·트래픽 전환 수행 (별도 저장소, 별도 실행) |
 
 ### 버전
 
 | 컴포넌트 | 버전 | 비고 |
 | --- | --- | --- |
-| Python | 3.12 | |
-| FastAPI | `TODO` | |
-| Uvicorn | `TODO` | |
-| HTTP 클라이언트 | `TODO` (httpx / requests) | Prometheus 조회용 |
-| 베이스 이미지 | `TODO` (예: `python:3.12-slim`) | |
-
-### 컨테이너 리소스
-
-| 항목 | 값 |
-| --- | --- |
-| 메모리 제한 | `TODO` |
-| 포트 | `TODO` (Tailscale 내부에서만 접근) |
+| Python | 3.11 이상 | CI는 3.11 |
+| FastAPI | 0.163.1 | 웹훅·조회 API |
+| Pydantic | 2.14.3 | Alertmanager 페이로드 검증 |
+| Uvicorn | 0.54.0 | ASGI 서버 |
+| httpx | 0.28.1 | 복구 엔진 호출 |
+| SQLite | Python 내장 | 장애 상태 저장 |
 
 ---
 
 ## 디렉터리
 
-<!-- TODO: 실제 트리로 교체. `tree -I '__pycache__|.venv' -L 3` 출력 붙여넣기 -->
-
 ```
-diagnosis-engine/
-├── Dockerfile
-├── docker-compose.yml
+elderberry-diagnosis-engine/
+├── main.py                       # FastAPI 앱: 웹훅 수신, 분류 규칙, 복구 엔진 전송, 재시도
+├── models.py                     # Alertmanager 페이로드 모델 (Pydantic)
+├── prom_client.py                # Prometheus 조회 보조 모듈
+├── slo.py                        # 가용성·SLO 달성 계산 보조 모듈
 ├── requirements.txt
-├── .env.example                  # 비밀값 목록 (실제 .env는 Git 제외)
-└── app/
-    ├── main.py                   # FastAPI 앱, 엔드포인트
-    ├── prometheus.py             # Prometheus 조회
-    ├── rules.py                  # 사이트 장애·Standby 판단 규칙
-    └── notify.py                 # Discord·복구 엔진 전달
+├── conftest.py                   # 테스트 시 메모리 DB + DRY_RUN 강제
+├── test_prom_client.py
+├── test_slo.py
+├── try_models.py                 # 모델 동작 확인용 스크립트
+├── samples/                      # Alertmanager 웹훅 예시 (테스트 입력)
+│   ├── site_firing.json          # AWS 사이트 장애
+│   ├── site_resolved.json
+│   ├── onprem_firing.json        # 온프렘 Standby 이상
+│   ├── onprem_firing_test.json   # test=true 알림 (무시되는지 확인용)
+│   ├── onprem_resolved.json
+│   ├── alert_pod_failure.json    # Pod 장애 (UNKNOWN 분류 확인용)
+│   └── alert_pod_failure_resolved.json
+├── docs/
+│   └── diagnosis_result_draft.json   # 복구 엔진 전달 형식 예시
+└── .github/workflows/ci.yml      # 비밀값 검사·문법 검사·테스트
 ```
+
+`prom_client.py`, `slo.py`는 Prometheus 직접 조회와 SLO 계산을 위한 보조 모듈이며, 현재 웹훅 처리 흐름(`main.py`)에서는 알림 조합만으로 판단합니다.
 
 ---
 
 ## 실행 방법
 
-모든 명령은 `TODO 경로`(예: `/opt/diagnosis-engine`)에서 실행합니다.
-
 ### 1. 저장소 받기
 
 ```bash
-git clone https://github.com/KTCloudElderberry/TODO-저장소이름.git /opt/diagnosis-engine
+git clone https://github.com/KTCloudElderberry/elderberry-diagnosis-engine.git
 ```
 
 ```bash
-cd /opt/diagnosis-engine
+cd elderberry-diagnosis-engine
 ```
 
-### 2. 비밀값·설정
+### 2. 가상환경·의존성
 
 ```bash
-cp .env.example .env
-```
-
-| 변수 | 내용 |
-| --- | --- |
-| `PROMETHEUS_URL` | 조회할 Prometheus 주소 (Tailscale) <!-- TODO: 실제 변수명 --> |
-| `DISCORD_WEBHOOK_URL` | 판단 결과 알림용 |
-| `RECOVERY_ENGINE_URL` | 복구 엔진 수신 주소 |
-| `TODO` | 판단 임계값 등 |
-
-### 3. 실행
-
-```bash
-docker compose up -d --build
+python -m venv .venv
 ```
 
 ```bash
-docker compose ps
+source .venv/bin/activate
 ```
 
-컨테이너가 `Up`이면 정상입니다.
-
-### 4. 동작 확인
+(Windows Git Bash는 `source .venv/Scripts/activate`)
 
 ```bash
-curl -s localhost:TODO포트/healthz
+pip install -r requirements.txt
 ```
 
-`{"status":"ok"}` <!-- TODO: 실제 응답 --> 가 나오면 정상입니다.
+### 3. 환경 변수
 
-테스트 알림 보내기 (Alertmanager 웹훅 형식):
+| 변수 | 기본값 | 내용 |
+| --- | --- | --- |
+| `RECOVERY_URL` | `http://127.0.0.1:8000` | 복구 엔진 주소 |
+| `DIAGNOSIS_API_KEY` | (없음) | 복구 엔진 인증 키. 없으면 전송하지 않고 재시도 대기 |
+| `DRY_RUN` | `1` | `1`이면 실제로 보내지 않고 보낼 내용만 출력. **운영에서만 `0`** |
+| `IGNORE_TEST` | `1` | `1`이면 `test="true"` 알림을 판단에서 제외 |
+| `SEND_RESOLVED` | `0` | `1`이면 장애 해소 이벤트도 복구 엔진에 보냄 |
+| `DB_PATH` | `incidents.db` | 장애 상태 SQLite 파일 경로 |
+
+API 키 등 비밀값은 Git에 올리지 않습니다 (`.env`, `*.db`는 `.gitignore`로 제외).
+
+### 4. 실행
 
 ```bash
-curl -s -X POST localhost:TODO포트/TODO-웹훅경로 \
-  -H 'Content-Type: application/json' \
-  -d @tests/sample_alert.json
+uvicorn main:app --host 0.0.0.0 --port 8001
 ```
 
-<!-- TODO: 샘플 파일이 없으면 이 블록 삭제 -->
+포트는 예시입니다. 복구 엔진 기본 주소가 8000번이므로 같은 VM에서는 다른 포트를 씁니다.
+
+### 5. 동작 확인
+
+```bash
+curl -s localhost:8001/healthz
+```
+
+`{"status":"healthy"}`가 나오면 정상입니다.
+
+샘플 알림으로 사이트 장애 판단 확인:
+
+```bash
+curl -s -X POST localhost:8001/alerts -H 'Content-Type: application/json' -d @samples/site_firing.json
+```
+
+`{"received":3}`가 나오고, `DRY_RUN=1`이면 로그에 `WOULD SEND:`와 함께 `SITE_OUTAGE` 이벤트가 출력됩니다.
+
+```bash
+curl -s localhost:8001/incidents
+```
+
+저장된 장애 목록과 상태(`firing`/`resolved`, 전송 여부, 재시도 상태)를 확인합니다.
+
+### 6. 테스트
+
+```bash
+pytest -v
+```
+
+`conftest.py`가 메모리 DB와 `DRY_RUN=1`을 강제하므로, 테스트 중에는 파일이 생기지 않고 복구 엔진에 요청도 가지 않습니다.
 
 ---
 
@@ -134,91 +159,141 @@ curl -s -X POST localhost:TODO포트/TODO-웹훅경로 \
 
 | 메서드 | 경로 | 호출 주체 | 내용 |
 | --- | --- | --- | --- |
-| GET | `/healthz` | 운영자·Docker | 생존 확인 |
-| POST | `TODO` | Alertmanager | 알림 수신 → 진단 시작 |
-| `TODO` | `TODO` | 복구 엔진 / 운영자 | 진단 결과 조회 등 |
+| GET | `/healthz` | 운영자·헬스체크 | 생존 확인 → `{"status":"healthy"}` |
+| POST | `/alerts` | Alertmanager | 웹훅 수신 → 분류·전달 → `{"received": 알림 수}` |
+| GET | `/incidents` | 운영자 | 저장된 전체 장애 상태 조회 |
+
+진단 엔진이 호출하는 복구 엔진 API:
+
+| 메서드 | 경로 | 인증 |
+| --- | --- | --- |
+| POST | `{RECOVERY_URL}/api/v1/diagnosis/events` | `X-Diagnosis-API-Key` 헤더 |
 
 ---
 
 ## 판단 규칙
 
-진단 엔진은 모니터링 저장소의 **라벨 규칙**(`env`, `service`, `category`, `target_name`)을 기준으로 Prometheus를 조회합니다. 라벨이 바뀌면 이 엔진의 쿼리도 같이 바꿔야 합니다.
+모니터링 저장소의 알림 규칙이 붙인 `alertname`과 `env` 라벨을 기준으로 판단합니다. 알림 이름이나 라벨이 바뀌면 `main.py`의 `RULES`도 같이 바꿔야 합니다.
 
-### 1. 사이트 장애 여부
-
-| 확인 항목 | 근거 지표 / 알림 | 장애로 보는 조건 |
-| --- | --- | --- |
-| 서비스 도메인 | Blackbox `target_name="service-domain"` | `TODO` (예: N분 연속 실패) |
-| AWS ALB 원본 | Blackbox `target_name="aws-alb"` | `TODO` |
-| AWS 지표 수신 | `AWSMetricsMissing` | `TODO` |
-| 가용성 SLI | `service="coupon"` recording rule | `TODO` (예: 목표 미달) |
-| Error Budget 소진 속도 | burn rate recording rule | `TODO` (예: 단기·장기 창 모두 초과) |
-
-| 결과 조합 | 판단 |
-| --- | --- |
-| 도메인 실패 + ALB 실패 | AWS 원본 장애 → 사이트 장애 |
-| 도메인 실패 + ALB 정상 | Cloudflare 경로 문제 → DR 대상 아님 |
-| `TODO` | `TODO` |
-
-### 2. Standby 안전 여부
-
-| 확인 항목 | 근거 지표 | 안전 조건 |
-| --- | --- | --- |
-| 온프렘 수신 준비 | Blackbox `target_name="onprem-standby"` | 성공 |
-| KT ↔ 온프렘 터널 | Blackbox `target_name="tunnel-onprem"` | 성공 |
-| DB 복제 지연 | CNPG 복제 지연 | `TODO` 초 이하 (RPO 목표) |
-| 대기 Pod | kube-state-metrics (온프렘) | 모두 Ready |
-
-하나라도 실패하면 Failover하지 않고 **HOLD**로 판단해 운영자에게 알립니다. <!-- TODO: 실제 동작 확인 -->
-
-### 3. 최종 결론
-
-| 사이트 장애 | Standby 안전 | 결론 | 다음 동작 |
+| 분류 | 사이트 | 조건 (모두 firing) | 의미 |
 | --- | --- | --- | --- |
-| 아니오 | - | `TODO` (예: 정상/관찰) | Discord 알림만 |
-| 예 | 예 | `TODO` (예: FAILOVER 권고) | 승인 요청 → 복구 엔진 전달 |
-| 예 | 아니오 | HOLD | DR 불가 경고 |
+| `SITE_OUTAGE` | `env=aws` | `ServiceDomainDown` + `AWSOriginDown` | 사용자 접속과 AWS 원본이 모두 실패 → AWS 사이트 장애 |
+| `RECOVERY_UNAVAILABLE` | `env=onprem` | `StandbyNotReady` + `OnpremMetricsMissing` | Standby 응답 없음 + 지표 수집도 끊김 |
+| `RECOVERY_UNAVAILABLE` | `env=onprem` | `StandbyNotReady` + `DeploymentReplicasUnavailable` | Standby 응답 없음 + 쿠폰 앱 Pod 부족 |
+| `RECOVERY_UNAVAILABLE` | `env=onprem` | `ReplicationLagHigh` | DB 복제 지연이 커서 데이터 손실(RPO) 위험 |
+| `UNKNOWN` | - | 위 조합에 해당하지 않음 | 복구 엔진에 보내지 않음 |
+
+- 규칙은 위에서부터 순서대로 확인하고, 처음 맞는 규칙으로 분류합니다.
+- `ServiceDomainDown`만 있고 `AWSOriginDown`이 없으면 Cloudflare 경로 문제일 수 있으므로 사이트 장애로 보지 않습니다.
+- `DeploymentReplicasUnavailable`은 `namespace=coupon`, `deployment=coupon`일 때만 셉니다.
+- `IGNORE_TEST=1`이면 `test="true"` 라벨이 붙은 알림은 무시합니다.
+
+---
+
+## 장애 처리 방식
+
+### 장애 단위
+
+| 상황 | 동작 |
+| --- | --- |
+| 새 `groupKey`로 firing | 새 장애 생성 (`incident_id`, `event_id` 발급) |
+| 같은 장애에서 알림이 더 옴 | 같은 장애로 유지, 알림 수만 갱신. 이미 보냈으면 다시 보내지 않음 |
+| resolved | 장애 상태를 `resolved`로 변경 |
+| resolved 후 같은 `groupKey`로 다시 firing | 이전 장애는 `groupKey#incident_id`로 보관하고 새 장애 생성 |
+
+### 전송·재시도
+
+| 복구 엔진 응답 | 동작 |
+| --- | --- |
+| 2xx | 전송 완료로 기록 |
+| 연결 실패·타임아웃(5초)·일반 오류 | 30 → 60 → 120 → 300초 간격으로 재시도 (300초 반복) |
+| `retry_after_seconds` 포함 | 그 시간과 기본 간격 중 긴 쪽만큼 기다림 |
+| `EVENT_ID_CONFLICT`, `RECOVERY_DATABASE_CONSTRAINT_FAILED`, `retryable: false` | 영구 실패로 기록하고 재시도하지 않음 |
+| 재시도 대기 중 장애가 resolved | firing 이벤트 재시도 중단 |
+
+- 재시도는 백그라운드 스레드가 5초마다 확인합니다. 웹훅 처리와 재시도가 같은 장애를 동시에 고치지 않도록 잠금(`state_lock`)을 씁니다.
+- 처음 만든 요청 본문을 저장해 두고 그대로 다시 보내므로, 재시도해도 `event_id`가 바뀌지 않습니다.
 
 ---
 
 ## 출력
 
-### Discord 메시지
-
-<!-- TODO: 실제 메시지 예시나 스크린샷 넣기 (포트폴리오에서 가장 눈에 띄는 부분) -->
-
-```
-TODO 예시 메시지
-```
-
 ### 복구 엔진 전달 형식
 
 ```json
 {
-  "TODO": "실제 payload 붙여넣기"
+  "event_id": "50b4798d-2ffc-4607-84c9-e94137718b8f",
+  "incident_id": "48c105bd-4e7f-4a4f-9e5c-72937cff4248",
+  "failure_type": "RECOVERY_UNAVAILABLE",
+  "source": "diagnosis-engine",
+  "detected_at": "2026-11-24T15:30:20.000+09:00",
+  "description": "RECOVERY_UNAVAILABLE: StandbyNotReady, OnpremMetricsMissing",
+  "diagnosis_result": {
+    "rule": "RECOVERY_UNAVAILABLE",
+    "alerts": ["StandbyNotReady", "OnpremMetricsMissing"],
+    "alert_details": [
+      {
+        "alertname": "StandbyNotReady",
+        "fingerprint": "aaaa111122223333",
+        "status": "firing",
+        "severity": "warning",
+        "startsAt": "2026-11-24T15:30:05.000+09:00",
+        "env": "onprem"
+      },
+      {
+        "alertname": "OnpremMetricsMissing",
+        "fingerprint": "bbbb444455556666",
+        "status": "firing",
+        "severity": "critical",
+        "startsAt": "2026-11-24T15:30:20.000+09:00",
+        "env": "onprem"
+      }
+    ]
+  }
 }
 ```
+
+| 필드 | 내용 |
+| --- | --- |
+| `event_id` | 이벤트 고유 ID. 재시도해도 같음 (복구 엔진 중복 처리 방지) |
+| `incident_id` | 장애 고유 ID. firing·resolved 이벤트가 같은 값을 가짐 |
+| `detected_at` | 근거 알림 중 가장 늦게 시작된 시각 (판단이 성립한 시점, MTTD 근거) |
+| `diagnosis_result` | 적용된 규칙과 근거 알림 목록 |
+
+`SEND_RESOLVED=1`이면 firing 이벤트에 `"status": "firing"`, `"resolved_at": null`이 붙고, 해소 시 별도 `event_id`로 `"status": "resolved"` 이벤트를 보냅니다.
 
 ---
 
 ## 설계 결정
 
-<!-- 포트폴리오·면접에서 가장 중요한 섹션. 왜 그렇게 만들었는지 2~4개만 -->
-
 | 결정 | 이유 |
 | --- | --- |
-| 진단과 복구를 별도 컨테이너로 분리 | `TODO` (예: 판단과 실행을 나눠 잘못된 자동 복구 방지, 각자 배포·장애 격리) |
-| 자동 Failover 전에 운영자 승인 | `TODO` |
-| Standby 상태가 나쁘면 HOLD | `TODO` (예: 데이터 손실 위험이 있는 DR은 장애보다 더 나쁠 수 있음) |
-| `TODO` | `TODO` |
+| 알림 한 개가 아니라 **알림 조합**으로 판단 | 하나의 점검 실패만으로 DR을 시작하면 오탐 위험이 큼. 도메인과 AWS 원본이 함께 실패할 때만 사이트 장애로 보고, 도메인만 실패하면 Cloudflare 경로 문제로 구분 |
+| 진단과 복구를 **별도 서비스로 분리** | 판단과 실행을 나눠 각자 배포·테스트하고, 진단 쪽 문제가 복구 실행에 바로 번지지 않게 함 |
+| **`event_id` 고정 + 저장된 본문 재전송** | 네트워크 오류로 재시도해도 복구 엔진이 같은 이벤트를 두 번 처리하지 않도록 (멱등성) |
+| **재시도와 영구 실패 구분** | 일시 오류는 간격을 늘려가며 재시도하고, 다시 보내도 의미 없는 거절은 바로 멈춰 불필요한 요청을 줄임 |
+| **SQLite에 상태 저장** | 엔진이 재시작돼도 이미 보낸 장애를 다시 보내지 않고, 대기 중이던 재시도도 이어감 |
+| **`DRY_RUN` 기본값 켜짐** | 설정을 빠뜨린 채 실행해도 실제 DR 이벤트가 나가지 않도록 안전한 쪽을 기본으로 둠 |
+
+---
+
+## CI
+
+`main` 푸시와 Pull Request마다 GitHub Actions가 실행됩니다.
+
+| 단계 | 도구 | 내용 |
+| --- | --- | --- |
+| 비밀값 검사 | gitleaks | 키·토큰이 커밋에 섞이지 않았는지 검사 |
+| 문법 검사 | ruff | 문법 오류·사용하지 않는 import 등 검사 |
+| 테스트 | pytest | 모듈 단위 테스트 |
 
 ---
 
 ## 보안
 
-- `.env`는 `.gitignore`로 제외합니다. 웹훅 URL 등 비밀값은 Git에 올리지 않습니다.
+- `.env`, `*.db`는 `.gitignore`로 제외합니다. API 키는 Git에 올리지 않습니다.
+- 복구 엔진 호출에는 `X-Diagnosis-API-Key` 헤더 인증을 씁니다.
 - IP, 포트, 계정 등 접속 정보는 README에 적지 않고 팀 노션 비공개 페이지에서 관리합니다.
-- 엔진 포트는 공인 IP에 열지 않고 Tailscale 내부에서만 접근합니다. <!-- TODO: 확인 -->
 
 ---
 
@@ -226,4 +301,4 @@ TODO 예시 메시지
 
 | 이름 | 역할 |
 | --- | --- |
-| TODO 이름 | 진단 엔진 (알림 수신, 사이트 장애·Standby 안전 판단, Prometheus 조회, 복구 엔진 연동) |
+| 박재영 | 진단 엔진 (알림 분류 규칙, 장애 단위 관리, 복구 엔진 연동·재시도, 상태 저장, 테스트·CI) |
